@@ -9,7 +9,7 @@
     app_user: springboot
     app_dir: /opt/springboot-aws-ec2
     jar_src: "{{ playbook_dir }}/../target"
-    java_package: openjdk-17-jdk-headless
+    java_package: openjdk-21-jdk-headless
 
   pre_tasks:
     - name: Wait for SSH to be available
@@ -27,7 +27,7 @@
 
   tasks:
     # ── System packages ──────────────────────────────────────────────────────
-    - name: Install Java 17 and Nginx
+    - name: Install Java 21 and Nginx
       ansible.builtin.apt:
         name:
           - "{{ java_package }}"
