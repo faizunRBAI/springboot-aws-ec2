@@ -1,0 +1,167 @@
+---
+- name: Configure Spring Boot application on EC2
+  hosts: app
+  become: true
+  gather_facts: true
+
+  vars:
+    app_name: springboot-aws-ec2
+    app_user: springboot
+    app_dir: /opt/springboot-aws-ec2
+    jar_src: "{{ playbook_dir }}/../target"
+    java_package: openjdk-17-jdk-headless
+
+  pre_tasks:
+    - name: Wait for SSH to be available
+      ansible.builtin.wait_for_connection:
+        timeout: 120
+        delay: 5
+
+    - name: Update apt cache
+      ansible.builtin.apt:
+        update_cache: true
+      retries: 5
+      delay: 10
+      register: apt_update
+      until: apt_update is succeeded
+
+  tasks:
+    # ── System packages ──────────────────────────────────────────────────────
+    - name: Install Java 17 and Nginx
+      ansible.builtin.apt:
+        name:
+          - "{{ java_package }}"
+          - nginx
+        state: present
+
+    # ── App user ─────────────────────────────────────────────────────────────
+    - name: Create application user
+      ansible.builtin.user:
+        name: "{{ app_user }}"
+        system: true
+        shell: /usr/sbin/nologin
+        home: "{{ app_dir }}"
+        create_home: false
+
+    - name: Create application directory
+      ansible.builtin.file:
+        path: "{{ app_dir }}"
+        state: directory
+        owner: "{{ app_user }}"
+        group: "{{ app_user }}"
+        mode: "0750"
+
+    # ── Deploy JAR ───────────────────────────────────────────────────────────
+    - name: Find JAR file
+      ansible.builtin.find:
+        paths: "{{ jar_src }}"
+        patterns: "*.jar"
+        excludes: "*-plain.jar"
+      register: jar_files
+      delegate_to: localhost
+      become: false
+
+    - name: Copy JAR to server
+      ansible.builtin.copy:
+        src: "{{ jar_files.files[0].path }}"
+        dest: "{{ app_dir }}/app.jar"
+        owner: "{{ app_user }}"
+        group: "{{ app_user }}"
+        mode: "0640"
+      notify: Restart springboot
+
+    # ── systemd service ──────────────────────────────────────────────────────
+    - name: Install systemd unit for Spring Boot
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/springboot.service
+        mode: "0644"
+        content: |
+          [Unit]
+          Description=Spring Boot Application — {{ app_name }}
+          After=network.target
+
+          [Service]
+          Type=simple
+          User={{ app_user }}
+          WorkingDirectory={{ app_dir }}
+          ExecStart=/usr/bin/java -jar {{ app_dir }}/app.jar
+          Restart=on-failure
+          RestartSec=10
+          StandardOutput=journal
+          StandardError=journal
+          SyslogIdentifier=springboot
+
+          [Install]
+          WantedBy=multi-user.target
+      notify: Restart springboot
+
+    - name: Enable and start Spring Boot service
+      ansible.builtin.systemd:
+        name: springboot
+        enabled: true
+        state: started
+        daemon_reload: true
+
+    # ── Nginx reverse proxy ──────────────────────────────────────────────────
+    - name: Remove default nginx site
+      ansible.builtin.file:
+        path: /etc/nginx/sites-enabled/default
+        state: absent
+      notify: Reload nginx
+
+    - name: Write nginx virtualhost for Spring Boot
+      ansible.builtin.copy:
+        dest: /etc/nginx/sites-available/springboot
+        mode: "0644"
+        content: |
+          server {
+              listen 80 default_server;
+              server_name _;
+
+              location / {
+                  proxy_pass         http://127.0.0.1:8080;
+                  proxy_set_header   Host $host;
+                  proxy_set_header   X-Real-IP $remote_addr;
+                  proxy_set_header   X-Forwarded-For $proxy_add_x_forwarded_for;
+                  proxy_connect_timeout 30s;
+                  proxy_read_timeout    60s;
+              }
+          }
+      notify: Reload nginx
+
+    - name: Enable nginx site
+      ansible.builtin.file:
+        src: /etc/nginx/sites-available/springboot
+        dest: /etc/nginx/sites-enabled/springboot
+        state: link
+      notify: Reload nginx
+
+    - name: Ensure nginx is enabled and running
+      ansible.builtin.systemd:
+        name: nginx
+        enabled: true
+        state: started
+
+    # ── Flush handlers before verify ─────────────────────────────────────────
+    - name: Flush handlers
+      ansible.builtin.meta: flush_handlers
+
+    # ── Health gate ──────────────────────────────────────────────────────────
+    - name: Wait for Spring Boot to be healthy
+      ansible.builtin.wait_for:
+        host: 127.0.0.1
+        port: 8080
+        timeout: 120
+        delay: 10
+
+  handlers:
+    - name: Restart springboot
+      ansible.builtin.systemd:
+        name: springboot
+        state: restarted
+        daemon_reload: true
+
+    - name: Reload nginx
+      ansible.builtin.systemd:
+        name: nginx
+        state: reloaded
